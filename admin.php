@@ -157,7 +157,7 @@ function kopf(string $titel, bool $navigation = true): void
   .lauf.warnung { color: var(--alt); font-weight: 600; }
 
   .werkzeuge { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
-  .werkzeuge input[type=search], .werkzeuge select { min-height: 40px; padding: 6px 10px; font: inherit;
+  .werkzeuge input[type=search], .werkzeuge select, .sammel select { min-height: 40px; padding: 6px 10px; font: inherit;
            border: 1px solid var(--linie); border-radius: 8px; background: var(--karte); color: var(--text); }
   .werkzeuge input[type=search] { flex: 1 1 220px; }
   .chip { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--linie); background: var(--karte);
@@ -185,6 +185,7 @@ function kopf(string $titel, bool $navigation = true): void
   .marke.alt { background: var(--alt); } .marke.fehler { background: var(--fehler); }
   .marke.aus { background: var(--aus); } .marke.neu { background: var(--neu); }
   .fav { color: #e83e8c; }
+  .hinweis.gut { color: var(--ok); font-weight: 600; }
 
   form.formular { max-width: 760px; background: var(--karte); border: 1px solid var(--linie); border-radius: 12px; padding: 20px; }
   .feld { margin-bottom: 16px; }
@@ -216,6 +217,7 @@ function kopf(string $titel, bool $navigation = true): void
   <?php if ($navigation): ?>
     <a class="knopf haupt" href="admin.php?seite=neu">＋ Webcam hinzufügen</a>
     <a class="knopf" href="admin.php?seite=protokoll">Protokoll</a>
+    <a class="knopf" href="admin.php?seite=einstellungen">Einstellungen</a>
     <a class="knopf" href="admin.php?export=1">Export</a>
     <a class="knopf" href="index.php">Slideshow</a>
     <form method="post" style="margin:0"><?= tokenFeld() ?><button name="aktion" value="abmelden">Abmelden</button></form>
@@ -389,19 +391,64 @@ if ($aktion !== '') {
             if (!$ids) {
                 weiter($zurueck, 'Bitte zuerst Webcams auswählen.');
             }
-            $cams = [];
+            // aktive Webcams laden, ausgeschaltete nur testen
+            $cams = $aus = [];
             foreach ($ids as $id) {
-                if (($c = webcamPerId($id)) && $c['aktiv']) {
-                    $cams[] = $c;
+                if ($c = webcamPerId($id)) {
+                    if ($c['aktiv']) {
+                        $cams[] = $c;
+                    } else {
+                        $aus[] = $c;
+                    }
                 }
             }
             $texte = [];
-            $namen = array_column($cams, 'titel', 'id');
+            $namen = array_column(array_merge($cams, $aus), 'titel', 'id');
             foreach (ladeWebcams($cams) as $id => $s) {
                 $texte[] = $namen[$id] . ': ' . ['OK' => 'neues Bild geladen', 'GLEICH' => 'Bild unverändert',
                     'ALT' => $s['meldung'], 'FEHLER' => 'Fehler – ' . $s['meldung']][$s['status']];
             }
+            pruefeAusgeschaltete($aus);
+            foreach ($aus as $c) {
+                $texte[] = $namen[$c['id']] . ' (ausgeschaltet): ' . webcamPerId($c['id'])['pruef_meldung'];
+            }
             weiter($zurueck . (count($ids) === 1 ? '#cam' . $ids[0] : ''), implode(' · ', $texte) ?: 'Nichts zu laden.');
+            // no break
+        case 'darstellung':
+            $wert = in_array($_POST['darstellung'] ?? '', ['ganz', 'fuellen'], true) ? $_POST['darstellung'] : '';
+            if (!$ids) {
+                weiter($zurueck, 'Bitte zuerst Webcams auswählen.');
+            }
+            foreach ($ids as $id) {
+                db()->prepare('UPDATE webcams SET darstellung = ? WHERE id = ?')->execute([$wert, $id]);
+            }
+            weiter($zurueck, count($ids) . ' Webcams: Darstellung „' . DARSTELLUNGEN[$wert] . '“.');
+            // no break
+        case 'einstellungen':
+            $thema = trim((string) ($_POST['ntfy_thema'] ?? ''));
+            $server = rtrim(trim((string) ($_POST['ntfy_server'] ?? '')), '/') ?: 'https://ntfy.sh';
+            if ($thema !== '' && !preg_match('/^[A-Za-z0-9_-]{1,64}$/', $thema)) {
+                weiter('admin.php?seite=einstellungen', 'Das Thema darf nur Buchstaben, Ziffern, „-“ und „_“ enthalten.');
+            }
+            if (!preg_match('#^https?://[^\s/]+(/[^\s]*)?$#', $server)) {
+                weiter('admin.php?seite=einstellungen', 'Die Server-Adresse muss mit http:// oder https:// beginnen.');
+            }
+            setzeEinstellung('ntfy_thema', $thema);
+            setzeEinstellung('ntfy_server', $server);
+            weiter('admin.php?seite=einstellungen', $thema === '' ? 'Benachrichtigungen ausgeschaltet.' : 'Gespeichert.');
+            // no break
+        case 'testnachricht':
+            weiter('admin.php?seite=einstellungen', benachrichtige('Test', 'Die Benachrichtigungen der Webcam-Slideshow funktionieren. 👍', 3, ['tada'])
+                ? 'Testnachricht verschickt – sie sollte gleich auf dem Handy erscheinen.'
+                : 'Senden fehlgeschlagen. Ist ein Thema eingetragen und der Server erreichbar?');
+            // no break
+        case 'sichern':
+            try {
+                $datei = basename(sichere());
+                weiter('admin.php?seite=einstellungen', "Sicherung erstellt: $datei");
+            } catch (Throwable $e) {
+                weiter('admin.php?seite=einstellungen', 'Sicherung fehlgeschlagen: ' . $e->getMessage());
+            }
             // no break
         case 'aus':
         case 'an':
@@ -418,8 +465,15 @@ if ($aktion !== '') {
             foreach ($ids as $id) {
                 setzeAktiv($id, $aktion === 'an');
             }
-            weiter($zurueck, count($ids) . ($aktion === 'an' ? ' eingeschaltet' : ' ausgeschaltet')
-                . ($aktion === 'an' ? ' – Bilder kommen mit dem nächsten Download.' : '.'));
+            if ($aktion === 'an') {
+                // gleich laden, damit die Bilder sofort in der Slideshow sind
+                $cams = array_filter(array_map('webcamPerId', $ids));
+                $ok = count(array_filter(ladeWebcams($cams), function (array $s): bool {
+                    return in_array($s['status'], ['OK', 'GLEICH'], true);
+                }));
+                weiter($zurueck, count($ids) . " eingeschaltet, davon $ok mit aktuellem Bild in der Slideshow.");
+            }
+            weiter($zurueck, count($ids) . ' ausgeschaltet. Sie werden alle ' . AUS_PRUEFEN_TAGE . ' Tage automatisch getestet.');
             // no break
         case 'favorit':
             foreach ($ids as $id) {
@@ -436,6 +490,18 @@ if (isset($_GET['export'])) {
     header('Content-Type: text/plain; charset=utf-8');
     header('Content-Disposition: attachment; filename="webcams-' . date('Y-m-d') . '.txt"');
     echo schreibeTextliste();
+    exit;
+}
+if (isset($_GET['sicherung'])) {
+    $datei = basename((string) $_GET['sicherung']);
+    $pfad = SICHERUNG_VERZ . '/' . $datei;
+    if (!preg_match('/^webcams-[0-9_-]+\.(sqlite|txt)$/', $datei) || !is_file($pfad)) {
+        weiter('admin.php?seite=einstellungen', 'Sicherung nicht gefunden.');
+    }
+    header('Content-Type: ' . (substr($datei, -4) === '.txt' ? 'text/plain; charset=utf-8' : 'application/octet-stream'));
+    header('Content-Disposition: attachment; filename="' . $datei . '"');
+    header('Content-Length: ' . filesize($pfad));
+    readfile($pfad);
     exit;
 }
 
@@ -502,6 +568,15 @@ if ($formular !== null || $seite === 'neu' || $seite === 'bearbeiten') {
       <div class="feld">
         <label for="notiz">Notiz</label>
         <textarea id="notiz" name="notiz"><?= h($d['notiz']) ?></textarea>
+      </div>
+      <div class="feld">
+        <label for="darstellung">Darstellung in der Slideshow</label>
+        <select id="darstellung" name="darstellung">
+          <?php foreach (DARSTELLUNGEN as $wert => $text): ?>
+            <option value="<?= h($wert) ?>" <?= ($d['darstellung'] ?? '') === $wert ? 'selected' : '' ?>><?= h($text) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <div class="klein">„Ganzes Bild“ empfiehlt sich für Wetterkarten und Grafiken, deren Ränder nicht abgeschnitten werden dürfen.</div>
       </div>
       <div class="feld">
         <label><input type="checkbox" name="aktiv" value="1" <?= $d['aktiv'] ? 'checked' : '' ?>> In der Slideshow anzeigen (aktiv)</label>
@@ -617,20 +692,101 @@ if ($seite === 'protokoll') {
     exit;
 }
 
+if ($seite === 'einstellungen') {
+    kopf('Einstellungen');
+    $thema = (string) einstellung('ntfy_thema', '');
+    $server = (string) einstellung('ntfy_server', 'https://ntfy.sh');
+    $vorschlag = 'webcam-' . bin2hex(random_bytes(6));
+    $letzte = (int) einstellung('letzte_sicherung', '0');
+    ?>
+    <h2>Benachrichtigungen aufs Handy</h2>
+    <form method="post" class="formular" style="margin-bottom:24px">
+      <?= tokenFeld() ?>
+      <p>Benachrichtigungen kommen über <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a> – eine kostenlose App
+         für Android und iPhone, ohne Anmeldung. So geht's:</p>
+      <ol>
+        <li>App <b>ntfy</b> aus dem App Store bzw. Google Play installieren.</li>
+        <li>Hier ein Thema eintragen und speichern. Der Name ist wie ein Passwort: Wer ihn kennt, kann mitlesen.
+            Darum einen schwer zu erratenden Namen wählen, z. B. <code><?= h($vorschlag) ?></code>.</li>
+        <li>In der App auf <b>+</b> tippen und genau dieses Thema abonnieren.</li>
+        <li>„Testnachricht senden“ – sie sollte nach wenigen Sekunden auf dem Handy erscheinen.</li>
+      </ol>
+      <div class="feld">
+        <label for="ntfy_thema">Thema</label>
+        <input type="text" id="ntfy_thema" name="ntfy_thema" value="<?= h($thema) ?>" placeholder="<?= h($vorschlag) ?>" autocomplete="off">
+        <div class="klein">Leer lassen, um Benachrichtigungen auszuschalten.</div>
+      </div>
+      <div class="feld">
+        <label for="ntfy_server">Server</label>
+        <input type="text" id="ntfy_server" name="ntfy_server" value="<?= h($server) ?>">
+        <div class="klein">Nur ändern, wenn du einen eigenen ntfy-Server betreibst.</div>
+      </div>
+      <div class="knoepfe">
+        <button class="haupt" name="aktion" value="einstellungen">Speichern</button>
+        <?php if ($thema !== ''): ?><button name="aktion" value="testnachricht">Testnachricht senden</button><?php endif; ?>
+      </div>
+      <p class="klein" style="margin-top:16px">Gemeldet wird – jeweils einmal, mit Entwarnung, wenn's wieder läuft:</p>
+      <ul class="klein">
+        <li>Der Download läuft nicht: zwischen <?= UEBERWACHUNG_VON ?> und <?= UEBERWACHUNG_BIS ?> Uhr länger als
+            <?= MAX_LUECKE_MIN ?> Minuten kein Lauf. Das prüft die Slideshow alle 5 Minuten – das Tablet muss dafür laufen.</li>
+        <li>Mehr als die Hälfte der Webcams liefert keine Bilder (z. B. Internet gestört).</li>
+        <li>Eine ausgeschaltete Webcam liefert wieder aktuelle Bilder.</li>
+        <li>Die automatische Sicherung ist fehlgeschlagen.</li>
+      </ul>
+    </form>
+
+    <h2>Sicherungen</h2>
+    <form method="post" class="formular">
+      <?= tokenFeld() ?>
+      <p>Alle <?= SICHERUNG_TAGE ?> Tage wird automatisch gesichert: die komplette Datenbank (<code>.sqlite</code>,
+         mit Status, Favoriten und Passwort) und die Webcam-Liste als Text (<code>.txt</code>).
+         Die letzten <?= SICHERUNG_ANZAHL ?> werden aufbewahrt in <code><?= h(SICHERUNG_VERZ) ?></code>.
+         Letzte Sicherung: <?= h(zeitText($letzte ?: null)) ?>.</p>
+      <p class="klein">Tipp: Die Sicherungen liegen auf derselben SD-Karte wie die Datenbank. Lade gelegentlich eine
+         herunter oder lege <code>SICHERUNG_VERZ</code> in <code>inc/konfig.local.php</code> auf einen USB-Stick oder ein
+         Netzlaufwerk (siehe README).</p>
+      <div class="knoepfe" style="margin-bottom:12px"><button name="aktion" value="sichern">Jetzt sichern</button></div>
+      <?php if ($liste = sicherungen()): ?>
+      <div style="overflow-x:auto"><table>
+        <tr><th>Datei</th><th>Größe</th><th>Erstellt</th></tr>
+        <?php foreach ($liste as $s): ?>
+        <tr><td><a href="admin.php?sicherung=<?= rawurlencode($s['datei']) ?>"><?= h($s['datei']) ?></a></td>
+            <td><?= max(1, intdiv($s['groesse'], 1024)) ?> KB</td><td><?= h(zeitText($s['zeit'])) ?></td></tr>
+        <?php endforeach; ?>
+      </table></div>
+      <?php else: ?><p class="klein">Noch keine Sicherung vorhanden.</p><?php endif; ?>
+    </form>
+
+    <h2>Ausgeschaltete Webcams</h2>
+    <p class="klein" style="max-width:760px">Ausgeschaltete Webcams werden alle <?= AUS_PRUEFEN_TAGE ?> Tage automatisch getestet.
+       Als „wieder erreichbar“ gilt eine Webcam erst, wenn sie ein aktuelles Bild liefert, das sich vom Bild beim
+       Ausschalten unterscheidet – ein gleichbleibendes Störungsbild löst also keine Meldung aus.</p>
+    <?php
+    fuss();
+    exit;
+}
+
 // ---- Übersicht ----------------------------------------------------------------
 
+try {
+    pruefeDownloadLaeuft();
+} catch (Throwable $e) {
+    // Benachrichtigung ist Nebensache
+}
 $filter = (string) ($_GET['filter'] ?? 'alle');
 $alle = alleWebcams();
-$zahlen = ['alle' => count($alle), 'probleme' => 0, 'aus' => 0, 'favoriten' => 0];
+$zahlen = ['alle' => count($alle), 'probleme' => 0, 'aus' => 0, 'favoriten' => 0, 'wieder' => 0];
 foreach ($alle as $c) {
     $zahlen['probleme'] += istProblem($c) ? 1 : 0;
     $zahlen['aus'] += $c['aktiv'] ? 0 : 1;
     $zahlen['favoriten'] += $c['favorit'];
+    $zahlen['wieder'] += !$c['aktiv'] && $c['pruef_status'] === 'LIEFERT' ? 1 : 0;
 }
 $liste = array_values(array_filter($alle, function (array $c) use ($filter): bool {
     switch ($filter) {
         case 'probleme':  return istProblem($c);
         case 'aus':       return !$c['aktiv'];
+        case 'wieder':    return !$c['aktiv'] && $c['pruef_status'] === 'LIEFERT';
         case 'favoriten': return (bool) $c['favorit'];
         default:          return true;
     }
@@ -653,6 +809,10 @@ if (!$lauf): ?>
     · <a href="admin.php?seite=protokoll">Protokoll</a>
   </p>
 <?php endif; ?>
+<?php if ($zahlen['wieder'] && $filter !== 'wieder'): ?>
+  <div class="meldung warnung">📷 <?= $zahlen['wieder'] === 1 ? 'Eine ausgeschaltete Webcam liefert' : $zahlen['wieder'] . ' ausgeschaltete Webcams liefern' ?>
+    wieder aktuelle Bilder. <a href="admin.php?filter=wieder">Ansehen und einschalten</a></div>
+<?php endif; ?>
 
 <div class="werkzeuge">
   <?php foreach (['alle' => 'Alle', 'probleme' => 'Probleme', 'aus' => 'Ausgeschaltet', 'favoriten' => '♥ Favoriten'] as $k => $t): ?>
@@ -664,6 +824,10 @@ if (!$lauf): ?>
 </div>
 <?php if ($filter === 'probleme'): ?>
   <p class="klein">Webcams mit Fehler, mit veraltetem Bild oder ohne neues Bild seit <?= DEFEKT_TAGE ?> Tagen – die ältesten zuerst.</p>
+<?php elseif ($filter === 'wieder'): ?>
+  <p class="klein">Ausgeschaltete Webcams, die beim letzten Test wieder ein aktuelles Bild geliefert haben. Prüfe die Vorschau und schalte sie mit „Ein“ wieder ein.</p>
+<?php elseif ($filter === 'aus'): ?>
+  <p class="klein">Ausgeschaltete Webcams werden alle <?= AUS_PRUEFEN_TAGE ?> Tage automatisch getestet. „⟳ Prüfen“ testet sofort.</p>
 <?php endif; ?>
 
 <form method="post" id="sammel" class="sammel">
@@ -675,6 +839,10 @@ if (!$lauf): ?>
   <button name="aktion" value="aus">Ausschalten</button>
   <button name="aktion" value="an">Einschalten</button>
   <button name="aktion" value="loeschen" class="gefahr" data-frage="Ausgewählte Webcams wirklich löschen?">Löschen</button>
+  <select name="darstellung" aria-label="Darstellung">
+    <?php foreach (DARSTELLUNGEN as $wert => $t): ?><option value="<?= h($wert) ?>"><?= h($t) ?></option><?php endforeach; ?>
+  </select>
+  <button name="aktion" value="darstellung">Darstellung setzen</button>
 </form>
 
 <?php if (!$liste): ?>
@@ -683,8 +851,11 @@ if (!$lauf): ?>
 <div class="raster">
 <?php foreach ($liste as $c):
     [$klasse, $text] = statusAnzeige($c);
-    $bild = $c['datei'] !== null && is_file(BILD_VERZ . '/' . $c['datei']);
-    $bildUrl = $bild ? BILD_URL . '/' . rawurlencode($c['datei']) . '?v=' . filemtime(BILD_VERZ . '/' . $c['datei']) : '';
+    // Vorschau: aktuelles Bild, bei ausgeschalteten Webcams das letzte Testbild
+    $vorschau = $c['aktiv'] ? $c['datei'] : ($c['pruef_datei'] !== null ? PRUEF_VERZ . '/' . $c['pruef_datei'] : null);
+    $bild = $vorschau !== null && is_file(BILD_VERZ . '/' . $vorschau);
+    $bildUrl = $bild ? BILD_URL . '/' . implode('/', array_map('rawurlencode', explode('/', $vorschau)))
+                       . '?v=' . filemtime(BILD_VERZ . '/' . $vorschau) : '';
     $suche = klein($c['titel'] . ' ' . $c['name'] . ' ' . $c['gruppe'] . ' ' . $c['quelle'] . ' ' . $c['notiz']);
     ?>
   <article class="karte<?= $c['aktiv'] ? '' : ' inaktiv' ?>" id="cam<?= $c['id'] ?>" data-suche="<?= h($suche) ?>" data-gruppe="<?= h($c['gruppe']) ?>">
@@ -700,8 +871,16 @@ if (!$lauf): ?>
         <?php if ($c['zuletzt_neu']): ?><span>Aufnahme <?= h(alterText(time() - $c['zuletzt_neu'])) ?></span><?php endif; ?>
       </div>
       <?php if ($c['meldung'] !== '' && $c['status'] !== 'GLEICH'): ?><div class="hinweis"><?= h($c['meldung']) ?></div><?php endif; ?>
+      <?php if (!$c['aktiv'] && $c['pruef_status'] !== ''): ?>
+        <div class="hinweis<?= $c['pruef_status'] === 'LIEFERT' ? ' gut' : '' ?>">
+          <?= $c['pruef_status'] === 'LIEFERT' ? '✔' : '✘' ?> Test <?= h(zeitText($c['pruef_zeit'])) ?>: <?= h($c['pruef_meldung']) ?></div>
+      <?php endif; ?>
+      <?php if ($c['darstellung'] !== ''): ?><div class="hinweis klein">🖼 <?= h(DARSTELLUNGEN[$c['darstellung']] ?? '') ?></div><?php endif; ?>
       <?php if ($c['notiz'] !== ''): ?><div class="hinweis klein">📝 <?= h($c['notiz']) ?></div><?php endif; ?>
-      <div class="klein" style="margin-top:4px">geprüft: <?= h(zeitText($c['zuletzt_versuch'])) ?></div>
+      <div class="klein" style="margin-top:4px">
+        <?php if ($c['aktiv']): ?>geprüft: <?= h(zeitText($c['zuletzt_versuch'])) ?>
+        <?php else: ?>nächster Test: <?= $c['pruef_zeit'] && AUS_PRUEFEN_TAGE > 0 ? h(date('d.m.', $c['pruef_zeit'] + AUS_PRUEFEN_TAGE * 86400)) : 'beim nächsten Download' ?><?php endif; ?>
+      </div>
     </div>
     <form method="post" class="aktionen">
       <?= tokenFeld() ?>
@@ -712,6 +891,7 @@ if (!$lauf): ?>
         <button name="aktion" value="laden" title="Jetzt neu laden">⟳ Laden</button>
         <button name="aktion" value="aus">Aus</button>
       <?php else: ?>
+        <button name="aktion" value="laden" title="Jetzt testen, ohne einzuschalten">⟳ Prüfen</button>
         <button name="aktion" value="an">Ein</button>
       <?php endif; ?>
       <button name="aktion" value="favorit" title="Favorit"><?= $c['favorit'] ? '♥' : '♡' ?></button>

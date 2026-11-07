@@ -31,6 +31,7 @@ function daten(): array
         $bilder[] = [
             'datei' => $c['datei'],
             'titel' => $c['titel'] !== '' ? $c['titel'] : $c['name'],
+            'darstellung' => $c['darstellung'],   // '' = wie am Tablet eingestellt, 'ganz', 'fuellen'
             'zeit'  => $zeit,
             // ?v= sorgt dafür, dass das Tablet nie ein veraltetes Bild aus dem Cache zeigt
             'url'   => BILD_URL . '/' . rawurlencode($c['datei']) . '?v=' . $zeit,
@@ -66,6 +67,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['favorit'])) {
     sendeJson(['favoriten' => favoriten()]);
 }
 if (isset($_GET['liste'])) {
+    // Das Tablet fragt alle 5 Minuten – dabei gleich prüfen, ob der Cron-Download noch läuft
+    try {
+        pruefeDownloadLaeuft();
+    } catch (Throwable $e) {
+        // Benachrichtigung ist Nebensache, die Slideshow soll trotzdem laufen
+    }
     sendeJson(daten());
 }
 
@@ -329,8 +336,10 @@ header('Cache-Control: no-store');
   function passeAn(e) {
     var img = e.img;
     if (!img.naturalWidth) return;
-    var fuellen = zustand.modus === 'fuellen';
-    if (zustand.modus === 'auto') {
+    // Einstellung der Webcam (Verwaltung) hat Vorrang vor der Einstellung am Tablet
+    var modus = (e.bild && e.bild.darstellung) || zustand.modus;
+    var fuellen = modus === 'fuellen';
+    if (modus === 'auto') {
       var arBild = img.naturalWidth / img.naturalHeight;
       var arSchirm = window.innerWidth / window.innerHeight;
       var verlust = 1 - Math.min(arBild / arSchirm, arSchirm / arBild);
@@ -346,6 +355,7 @@ header('Cache-Control: no-store');
     var b = bilder[r[zustand.pos]];
     var id = ++ladeId;
     var e = ebenen[1 - aktiv];
+    e.bild = b;
     stoppeTimer();
 
     e.img.onload = function () {

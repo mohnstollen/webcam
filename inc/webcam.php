@@ -26,6 +26,14 @@ foreach ([
     'MIN_BYTES'        => 2000,                           // kleinere Dateien gelten als defekt
     'MAX_ALTER_MIN'    => 1440,                           // ältere Aufnahmen gelten als veraltet (24 h)
     'DEFEKT_TAGE'      => 2,                              // so lange ohne neues Bild = Problemfall
+    'AUS_PRUEFEN_TAGE' => 7,                              // ausgeschaltete Webcams so oft testen (0 = nie)
+    'SICHERUNG_TAGE'   => 7,                              // automatische Sicherung so oft (0 = nie)
+    'SICHERUNG_ANZAHL' => 8,                              // so viele Sicherungen aufbewahren
+    // Benachrichtigung "Download läuft nicht": nur zwischen diesen Uhrzeiten prüfen
+    // (passend zum Cron-Zeitplan) und melden, wenn so lange kein Lauf war
+    'UEBERWACHUNG_VON' => 8,
+    'UEBERWACHUNG_BIS' => 21,
+    'MAX_LUECKE_MIN'   => 120,
     // Aktueller Firefox (ESR). Manche Server liefern ohne Browser-Kennung nichts aus.
     'USER_AGENT'       => 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0',
 ] as $schluessel => $wert) {
@@ -33,6 +41,12 @@ foreach ([
         define($schluessel, $wert);
     }
 }
+if (!defined('SICHERUNG_VERZ')) {
+    define('SICHERUNG_VERZ', DATEN_VERZ . '/sicherungen');   // besser: USB-Stick oder Netzlaufwerk
+}
+const PRUEF_VERZ = '_pruefung';   // Unterordner von BILD_VERZ: Testbilder ausgeschalteter Webcams
+const DARSTELLUNGEN = ['' => 'Wie am Tablet eingestellt', 'ganz' => 'Immer ganzes Bild (nie beschneiden)',
+                       'fuellen' => 'Immer bildschirmfüllend'];
 
 const BILD_TYPEN  = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp'];
 const NAME_MUSTER = '/^[a-z0-9][a-z0-9_-]*$/';
@@ -81,6 +95,7 @@ function db(): PDO
             zuletzt_ok      INTEGER,                     -- letztes gültiges Bild (auch unverändert)
             zuletzt_neu     INTEGER,                     -- Aufnahmezeit des neuesten Bildes
             fehler_folge    INTEGER NOT NULL DEFAULT 0
+            -- weitere Spalten: siehe neueSpalten unten
         );
         CREATE TABLE IF NOT EXISTS einstellungen (
             schluessel TEXT PRIMARY KEY,
@@ -97,6 +112,20 @@ function db(): PDO
             fehler   INTEGER NOT NULL
         );
     ");
+    // Spalten, die nach der ersten Version dazukamen – bestehende Datenbanken werden ergänzt
+    $neueSpalten = [
+        'darstellung'   => "TEXT NOT NULL DEFAULT ''",  // '' = wie am Tablet, 'ganz', 'fuellen'
+        'pruef_zeit'    => 'INTEGER',                    // ausgeschaltet: letzter Test
+        'pruef_status'  => "TEXT NOT NULL DEFAULT ''",  // LIEFERT, GLEICH, ALT, FEHLER
+        'pruef_meldung' => "TEXT NOT NULL DEFAULT ''",
+        'pruef_datei'   => 'TEXT',                       // Testbild in BILD_VERZ/_pruefung
+    ];
+    $vorhanden = array_column($db->query('PRAGMA table_info(webcams)')->fetchAll(), 'name');
+    foreach ($neueSpalten as $spalte => $art) {
+        if (!in_array($spalte, $vorhanden, true)) {
+            $db->exec("ALTER TABLE webcams ADD COLUMN $spalte $art");
+        }
+    }
     return $db;
 }
 
@@ -104,7 +133,7 @@ function db(): PDO
 function zeile(array $r): array
 {
     foreach (['id', 'aktiv', 'favorit', 'erstellt', 'breite', 'hoehe', 'zuletzt_versuch',
-              'zuletzt_ok', 'zuletzt_neu', 'fehler_folge'] as $s) {
+              'zuletzt_ok', 'zuletzt_neu', 'fehler_folge', 'pruef_zeit'] as $s) {
         if (isset($r[$s])) {
             $r[$s] = (int) $r[$s];
         }
@@ -203,6 +232,7 @@ function pruefeEingaben(array $e, int $id = 0): array
         'gruppe' => trim((string) ($e['gruppe'] ?? '')),
         'notiz'  => trim((string) ($e['notiz'] ?? '')),
         'aktiv'  => empty($e['aktiv']) ? 0 : 1,
+        'darstellung' => in_array($e['darstellung'] ?? '', ['ganz', 'fuellen'], true) ? $e['darstellung'] : '',
     ];
     if ($d['name'] === '') {
         $d['name'] = slug($d['titel']);
@@ -230,39 +260,82 @@ function pruefeEingaben(array $e, int $id = 0): array
 
 function legeAn(array $d): int
 {
-    db()->prepare('INSERT INTO webcams (name, titel, quelle, gruppe, notiz, aktiv, erstellt)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)')
-        ->execute([$d['name'], $d['titel'], $d['quelle'], $d['gruppe'], $d['notiz'], $d['aktiv'], time()]);
+    db()->prepare('INSERT INTO webcams (name, titel, quelle, gruppe, notiz, aktiv, darstellung, erstellt)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        ->execute([$d['name'], $d['titel'], $d['quelle'], $d['gruppe'], $d['notiz'], $d['aktiv'],
+                   $d['darstellung'] ?? '', time()]);
     return (int) db()->lastInsertId();
 }
 
 function aendere(array $alt, array $d): void
 {
     $datei = $alt['datei'];
-    if ($d['name'] !== $alt['name'] && $datei !== null) {
-        // Umbenennen: Bild mitnehmen
-        $neu = $d['name'] . '.' . pathinfo($datei, PATHINFO_EXTENSION);
-        $datei = @rename(BILD_VERZ . "/$datei", BILD_VERZ . "/$neu") ? $neu : null;
+    $pruefDatei = $alt['pruef_datei'];
+    if ($d['name'] !== $alt['name']) {
+        // Umbenennen: Bilder mitnehmen
+        if ($datei !== null) {
+            $neu = $d['name'] . '.' . pathinfo($datei, PATHINFO_EXTENSION);
+            $datei = @rename(BILD_VERZ . "/$datei", BILD_VERZ . "/$neu") ? $neu : null;
+        }
+        if ($pruefDatei !== null) {
+            $neu = $d['name'] . '.' . pathinfo($pruefDatei, PATHINFO_EXTENSION);
+            $pruefDatei = @rename(pruefPfad($pruefDatei), pruefPfad($neu)) ? $neu : null;
+        }
     }
     $quelleNeu = $d['quelle'] !== $alt['quelle'];
-    db()->prepare('UPDATE webcams SET name = ?, titel = ?, quelle = ?, gruppe = ?, notiz = ?, aktiv = ?, datei = ?'
-                  . ($quelleNeu ? ", status = 'NEU', meldung = '', fehler_folge = 0" : '') . ' WHERE id = ?')
-        ->execute([$d['name'], $d['titel'], $d['quelle'], $d['gruppe'], $d['notiz'], $d['aktiv'], $datei, $alt['id']]);
-    if (!$d['aktiv']) {
-        entferneBild($alt['id']);
+    db()->prepare('UPDATE webcams SET name = ?, titel = ?, quelle = ?, gruppe = ?, notiz = ?, darstellung = ?,
+                   datei = ?, pruef_datei = ?'
+                  . ($quelleNeu ? ", status = 'NEU', meldung = '', fehler_folge = 0, pruef_status = '', pruef_meldung = ''" : '')
+                  . ' WHERE id = ?')
+        ->execute([$d['name'], $d['titel'], $d['quelle'], $d['gruppe'], $d['notiz'], $d['darstellung'],
+                   $datei, $pruefDatei, $alt['id']]);
+    if ((bool) $alt['aktiv'] !== (bool) $d['aktiv']) {
+        setzeAktiv($alt['id'], (bool) $d['aktiv']);
     }
 }
 
+function pruefPfad(string $datei): string
+{
+    return BILD_VERZ . '/' . PRUEF_VERZ . '/' . $datei;
+}
+
+/**
+ * Ein-/Ausschalten. Beim Ausschalten wird das letzte Bild als Vergleichsbild für die
+ * wöchentliche Prüfung aufbewahrt: Liefert die Webcam später genau dieses Bild (z. B. ein
+ * Störungsbild), gilt sie nicht als "wieder da".
+ */
 function setzeAktiv(int $id, bool $an): void
 {
-    db()->prepare('UPDATE webcams SET aktiv = ? WHERE id = ?')->execute([$an ? 1 : 0, $id]);
-    if (!$an) {
-        entferneBild($id);
+    $cam = webcamPerId($id);
+    if (!$cam) {
+        return;
     }
+    if ($an) {
+        if ($cam['pruef_datei'] !== null) {
+            @unlink(pruefPfad($cam['pruef_datei']));
+        }
+        db()->prepare("UPDATE webcams SET aktiv = 1, pruef_zeit = NULL, pruef_status = '', pruef_meldung = '',
+                       pruef_datei = NULL WHERE id = ?")->execute([$id]);
+        return;
+    }
+    $pruefDatei = $cam['pruef_datei'];
+    if ($cam['datei'] !== null && is_file(BILD_VERZ . '/' . $cam['datei'])) {
+        @mkdir(BILD_VERZ . '/' . PRUEF_VERZ, 0775);
+        if ($pruefDatei !== null) {
+            @unlink(pruefPfad($pruefDatei));
+        }
+        $pruefDatei = @rename(BILD_VERZ . '/' . $cam['datei'], pruefPfad($cam['datei'])) ? $cam['datei'] : null;
+    }
+    db()->prepare("UPDATE webcams SET aktiv = 0, datei = NULL, pruef_zeit = ?, pruef_status = '', pruef_meldung = '',
+                   pruef_datei = ? WHERE id = ?")->execute([time(), $pruefDatei, $id]);
 }
 
 function loesche(int $id): void
 {
+    $cam = webcamPerId($id);
+    if ($cam && $cam['pruef_datei'] !== null) {
+        @unlink(pruefPfad($cam['pruef_datei']));
+    }
     entferneBild($id);
     db()->prepare('DELETE FROM webcams WHERE id = ?')->execute([$id]);
 }
@@ -716,6 +789,13 @@ function raeumeAuf(bool $alteLoeschen): array
             db()->prepare('UPDATE webcams SET datei = NULL WHERE id = ?')->execute([$id]);
         }
     }
+    // Testbilder, die zu keiner ausgeschalteten Webcam mehr gehören
+    $pruefDateien = array_flip(array_filter(array_column(alleWebcams('aktiv = 0'), 'pruef_datei')));
+    foreach (glob(BILD_VERZ . '/' . PRUEF_VERZ . '/*') ?: [] as $pfad) {
+        if (!isset($pruefDateien[basename($pfad)])) {
+            @unlink($pfad);
+        }
+    }
     foreach (glob(DATEN_VERZ . '/veraltet/*') ?: [] as $ref) {
         if (filemtime($ref) < time() - 7 * 86400) {
             @unlink($ref);
@@ -759,9 +839,190 @@ function downloadLauf(): ?array
     foreach ($aufgeraeumt as $m) {
         $text[] = "  $m";
     }
+
+    // Ausgeschaltete Webcams, deren Prüfung fällig ist
+    $faellig = AUS_PRUEFEN_TAGE > 0
+        ? array_slice(alleWebcams('aktiv = 0 AND (pruef_zeit IS NULL OR pruef_zeit < ?)', [time() - AUS_PRUEFEN_TAGE * 86400]), 0, 20)
+        : [];
+    if ($faellig) {
+        $wieder = pruefeAusgeschaltete($faellig);
+        $text[] = sprintf('  %d ausgeschaltete Webcams geprüft%s', count($faellig),
+            $wieder ? ', wieder erreichbar: ' . implode(', ', $wieder) : '');
+        if ($wieder) {
+            benachrichtige('Webcam wieder erreichbar',
+                implode(', ', $wieder) . (count($wieder) === 1 ? ' liefert' : ' liefern')
+                . ' wieder Bilder. In der Verwaltung unter „Ausgeschaltet“ ansehen und einschalten.', 3, ['camera']);
+        }
+    }
+
+    // Benachrichtigungen: Lauf hat stattgefunden; ungewöhnlich viele Fehler?
+    warnung('lauf', false, '', '', 'Der Webcam-Download läuft wieder.');
+    warnung('fehler', count($cams) >= 10 && $z['FEHLER'] > count($cams) / 2,
+        'Viele Webcams ausgefallen',
+        "{$z['FEHLER']} von " . count($cams) . ' Webcams liefern keine Bilder – ist die Internetverbindung des Raspberry gestört?',
+        'Die Webcams liefern wieder normal Bilder.');
+
+    // Automatische Sicherung
+    if (SICHERUNG_TAGE > 0 && (int) einstellung('letzte_sicherung', '0') < time() - SICHERUNG_TAGE * 86400 + 600) {
+        try {
+            $text[] = '  Sicherung erstellt: ' . basename(sichere());
+        } catch (Throwable $e) {
+            $text[] = '  Sicherung fehlgeschlagen: ' . $e->getMessage();
+            benachrichtige('Webcam-Sicherung fehlgeschlagen', $e->getMessage(), 4, ['warning']);
+        }
+    }
+
     protokolliere($text);
     flock($sperre, LOCK_UN);
     return ['text' => $text, 'zaehler' => $z];
+}
+
+/**
+ * Ausgeschaltete Webcams testen. Das Testbild landet in BILD_VERZ/_pruefung (Vorschau in
+ * der Verwaltung). "Liefert wieder" gilt nur, wenn das Bild aktuell ist und sich vom
+ * letzten bekannten Bild unterscheidet. Gibt die Titel der Webcams zurück, die neu
+ * wieder liefern.
+ */
+function pruefeAusgeschaltete(array $cams): array
+{
+    if (!$cams) {
+        return [];
+    }
+    $start = time();
+    $nachId = array_column($cams, null, 'id');
+    $wieder = [];
+    @mkdir(BILD_VERZ . '/' . PRUEF_VERZ, 0775, true);
+    ladeAlle(array_column($cams, 'quelle', 'id'), function ($id, array $e) use ($nachId, $start, &$wieder): void {
+        $c = $nachId[$id];
+        $p = pruefeBild($e, $start);
+        $pruefDatei = $c['pruef_datei'];
+        if (isset($p['fehler'])) {
+            [$status, $meldung] = ['FEHLER', $p['fehler']];
+        } else {
+            $alt = $pruefDatei !== null ? @file_get_contents(pruefPfad($pruefDatei)) : false;
+            if ($p['veraltet']) {
+                [$status, $meldung] = ['ALT', 'veraltet: Aufnahme vom ' . date('d.m.Y H:i', $p['aufnahme'])];
+            } elseif ($alt !== false && $alt === $p['daten']) {
+                [$status, $meldung] = ['GLEICH', 'liefert dasselbe Bild wie zuletzt (Störungsbild?)'];
+            } else {
+                [$status, $meldung] = ['LIEFERT', 'liefert wieder aktuelle Bilder'];
+                if ($c['pruef_status'] !== 'LIEFERT') {
+                    $wieder[] = $c['titel'];
+                }
+            }
+            // Testbild aufbewahren (Vorschau, Vergleich beim nächsten Mal)
+            if ($pruefDatei !== null && $pruefDatei !== "{$c['name']}.{$p['endung']}") {
+                @unlink(pruefPfad($pruefDatei));
+            }
+            $pruefDatei = "{$c['name']}.{$p['endung']}";
+            @file_put_contents(pruefPfad($pruefDatei), $p['daten']);
+        }
+        db()->prepare('UPDATE webcams SET pruef_zeit = ?, pruef_status = ?, pruef_meldung = ?, pruef_datei = ? WHERE id = ?')
+            ->execute([$start, $status, $meldung, $pruefDatei, $id]);
+    });
+    return $wieder;
+}
+
+// =============================================================================
+// Benachrichtigungen (ntfy) und Sicherung
+// =============================================================================
+
+/**
+ * Nachricht über ntfy (https://ntfy.sh) aufs Handy schicken. Server und Thema werden in
+ * der Verwaltung unter "Einstellungen" festgelegt; ohne Thema passiert nichts.
+ */
+function benachrichtige(string $titel, string $text, int $prioritaet = 3, array $tags = []): bool
+{
+    $thema = (string) einstellung('ntfy_thema', '');
+    if ($thema === '') {
+        return false;
+    }
+    $server = rtrim((string) einstellung('ntfy_server', 'https://ntfy.sh'), '/');
+    $ch = curl_init($server);
+    curl_setopt_array($ch, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => json_encode(['topic' => $thema, 'title' => $titel, 'message' => $text,
+                                               'priority' => $prioritaet, 'tags' => $tags], JSON_UNESCAPED_UNICODE),
+        CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 10,
+        CURLOPT_CONNECTTIMEOUT => 5,
+    ]);
+    $ok = curl_exec($ch) !== false && curl_getinfo($ch, CURLINFO_HTTP_CODE) < 300;
+    curl_close($ch);
+    return $ok;
+}
+
+/** Nur beim Wechsel des Zustands benachrichtigen (Warnung bzw. Entwarnung), nicht bei jedem Lauf. */
+function warnung(string $schluessel, bool $aktiv, string $titel, string $text, string $entwarnung): void
+{
+    $war = einstellung("warnung_$schluessel", '0') === '1';
+    if ($aktiv && !$war) {
+        benachrichtige($titel, $text, 4, ['warning']);
+        setzeEinstellung("warnung_$schluessel", '1');
+    } elseif (!$aktiv && $war) {
+        benachrichtige('Entwarnung', $entwarnung, 2, ['white_check_mark']);
+        setzeEinstellung("warnung_$schluessel", '0');
+    }
+}
+
+/**
+ * Läuft der Cron-Download? Wird von Slideshow (alle 5 Minuten) und Verwaltung aufgerufen –
+ * fällt der Cron-Job aus, kann er sich ja nicht selbst melden.
+ */
+function pruefeDownloadLaeuft(): void
+{
+    $stunde = (int) date('G');
+    $lauf = letzterLauf();
+    if ($lauf === null || $stunde < UEBERWACHUNG_VON || $stunde >= UEBERWACHUNG_BIS) {
+        return;
+    }
+    warnung('lauf', time() - $lauf['start'] > MAX_LUECKE_MIN * 60,
+        'Webcam-Download läuft nicht',
+        'Der letzte Download war ' . date('d.m. \u\m H:i', $lauf['start']) . ' Uhr. Läuft der Cron-Job (/etc/cron.d/webcam)?',
+        'Der Webcam-Download läuft wieder.');
+}
+
+/** Sicherung: vollständige Kopie der Datenbank + Textliste. Liefert den Pfad der Datenbank-Kopie. */
+function sichere(): string
+{
+    if (!is_dir(SICHERUNG_VERZ) && !@mkdir(SICHERUNG_VERZ, 0775, true)) {
+        throw new RuntimeException('Sicherungsverzeichnis lässt sich nicht anlegen: ' . SICHERUNG_VERZ);
+    }
+    $basis = SICHERUNG_VERZ . '/webcams-' . date('Y-m-d_His');
+    try {
+        db()->exec('VACUUM INTO ' . db()->quote("$basis.sqlite"));     // konsistente Kopie im laufenden Betrieb
+    } catch (PDOException $e) {
+        db()->exec('PRAGMA wal_checkpoint(TRUNCATE)');                   // ältere SQLite-Versionen
+        if (!@copy(DATEN_VERZ . '/webcams.sqlite', "$basis.sqlite")) {
+            throw new RuntimeException('Kopieren der Datenbank fehlgeschlagen');
+        }
+    }
+    if (@file_put_contents("$basis.txt", schreibeTextliste()) === false) {
+        throw new RuntimeException('Schreiben der Textliste fehlgeschlagen');
+    }
+    // Ältere Sicherungen aufräumen
+    foreach (['sqlite', 'txt'] as $endung) {
+        $alle = glob(SICHERUNG_VERZ . "/webcams-*.$endung") ?: [];
+        rsort($alle);
+        foreach (array_slice($alle, max(1, SICHERUNG_ANZAHL)) as $alt) {
+            @unlink($alt);
+        }
+    }
+    setzeEinstellung('letzte_sicherung', (string) time());
+    return "$basis.sqlite";
+}
+
+/** Vorhandene Sicherungen, neueste zuerst: [datei, groesse, zeit] */
+function sicherungen(): array
+{
+    $liste = [];
+    $dateien = array_merge(glob(SICHERUNG_VERZ . '/webcams-*.sqlite') ?: [], glob(SICHERUNG_VERZ . '/webcams-*.txt') ?: []);
+    foreach ($dateien as $pfad) {
+        $liste[] = ['datei' => basename($pfad), 'groesse' => (int) filesize($pfad), 'zeit' => (int) filemtime($pfad)];
+    }
+    usort($liste, function (array $a, array $b): int { return strcmp($b['datei'], $a['datei']); });
+    return $liste;
 }
 
 function protokolliere(array $zeilen): void

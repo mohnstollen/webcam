@@ -83,6 +83,57 @@ Cron-Job dürften sie nicht mehr ändern.
 * **Protokoll:** die letzten Download-Läufe und `download.log`. Ist der letzte Lauf länger als
   2 Stunden her, warnt die Übersicht („Läuft der Cron-Job?“).
 * **Export** lädt alle Webcams als Textliste herunter (Sicherung).
+* **Darstellung pro Webcam:** „Wie am Tablet eingestellt“, „Immer ganzes Bild (nie beschneiden)“
+  oder „Immer bildschirmfüllend“. Für Wetterkarten empfiehlt sich „ganzes Bild“, damit Legende und
+  Ränder nicht abgeschnitten werden. Für viele Webcams auf einmal: Gruppe wählen → „alle sichtbaren
+  auswählen“ → „Darstellung setzen“.
+* **Ausgeschaltete Webcams** werden alle 7 Tage automatisch getestet. „⟳ Prüfen“ testet sofort.
+  Beim Ausschalten wird das letzte Bild als Vergleich aufbewahrt. „Wieder erreichbar“ gilt nur bei
+  einem aktuellen Bild, das sich davon unterscheidet; ein gleichbleibendes Störungsbild zählt nicht.
+  Die Übersicht weist auf solche Webcams hin, mit Vorschau. „Ein“ schaltet sie ein und lädt sofort
+  das aktuelle Bild.
+
+## Benachrichtigungen aufs Handy
+
+Unter **Einstellungen** in der Verwaltung lässt sich [ntfy](https://ntfy.sh) einrichten: kostenlose App
+für Android und iPhone, ohne Konto. Gemeldet wird jeweils einmal, mit Entwarnung, wenn es wieder läuft:
+
+* **Der Download läuft nicht:** zwischen 8 und 21 Uhr länger als 2 Stunden kein Lauf. Ein
+  ausgefallener Cron-Job kann sich nicht selbst melden. Deshalb prüft das die Slideshow bei ihrer
+  Abfrage alle 5 Minuten, und das Tablet muss dafür laufen.
+* **Viele Webcams ausgefallen:** mehr als die Hälfte liefert keine Bilder, z. B. weil das Internet
+  gestört ist.
+* **Webcam wieder erreichbar:** eine ausgeschaltete Webcam liefert wieder aktuelle Bilder.
+* **Sicherung fehlgeschlagen.**
+
+Uhrzeiten und Grenze anpassen (passend zum Cron-Zeitplan) in `inc/konfig.local.php`:
+`UEBERWACHUNG_VON`, `UEBERWACHUNG_BIS`, `MAX_LUECKE_MIN`.
+
+## Sicherungen
+
+Alle 7 Tage legt der Download-Lauf automatisch eine Sicherung an: eine vollständige Kopie der
+Datenbank (`.sqlite`, mit Status, Favoriten, Einstellungen und Passwort) und die Webcam-Liste als
+Text (`.txt`). Die letzten 8 bleiben erhalten, standardmäßig in `/var/lib/webcam/sicherungen`. Unter
+**Einstellungen** gibt es „Jetzt sichern“ und die Sicherungen zum Herunterladen.
+
+Weil die Sicherungen sonst auf derselben SD-Karte liegen, lohnt sich ein anderer Speicherort,
+z. B. ein USB-Stick:
+
+```php
+// inc/konfig.local.php
+define('SICHERUNG_VERZ', '/media/usbstick/webcam-sicherungen');   // www-data braucht Schreibrechte
+```
+
+**Wiederherstellen** einer Datenbank-Sicherung:
+
+```sh
+sudo cp /var/lib/webcam/sicherungen/webcams-JJJJ-MM-TT_HHMMSS.sqlite /var/lib/webcam/webcams.sqlite
+sudo rm -f /var/lib/webcam/webcams.sqlite-wal /var/lib/webcam/webcams.sqlite-shm
+sudo chown www-data: /var/lib/webcam/webcams.sqlite
+```
+
+Eine Text-Sicherung lässt sich in eine leere Datenbank importieren:
+`sudo -u www-data php webcam-cli.php import DATEI` (siehe Kommandozeile).
 
 ## Kommandozeile
 
@@ -133,4 +184,7 @@ define('ANZEIGE_SEKUNDEN', 30);   // Anzeigedauer pro Bild
 define('WIEDERHOLUNG_MIN', 60);   // Bild frühestens nach 60 Minuten wieder zeigen
 define('MAX_ALTER_MIN', 720);     // Bilder schon nach 12 Stunden als veraltet behandeln
 define('DEFEKT_TAGE', 3);         // erst nach 3 Tagen ohne neues Bild unter „Probleme“
+define('AUS_PRUEFEN_TAGE', 7);    // ausgeschaltete Webcams so oft testen (0 = nie)
+define('SICHERUNG_TAGE', 7);      // automatische Sicherung so oft (0 = nie)
+define('SICHERUNG_ANZAHL', 8);    // so viele Sicherungen aufbewahren
 ```
