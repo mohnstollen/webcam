@@ -396,16 +396,16 @@ function absoluteUrl(string $src, string $basis): string
 }
 
 /**
- * Das Webcam-Bild einer HTML-Seite finden. Jedes <img> wird bewertet:
+ * Das Webcam-Bild einer HTML-Seite finden. Jedes <img>, jedes Vorschaubild
+ * eines <video> (poster) und das Vorschaubild für soziale Netze (og:image) wird bewertet:
  *   + "cam" in Adresse, alt- oder title-Text, + Endung .jpg,
- *   + Wörter wie download/snap/live/aktuell, − Logos, Icons, Banner, Werbung.
+ *   + Wörter wie download/snap/live/aktuell, − Logos, Icons, Banner, Werbung,
+ *   + og:image und poster, weil sie meist das eigentliche Webcam-Bild zeigen.
  * So werden auch Bilder gefunden, die ein Skript ausliefert (z. B. src="_download.php").
  */
 function findeBild(string $html, string $seite): ?string
 {
-    if (!preg_match_all('/<img\b[^>]*>/i', $html, $tags)) {
-        return null;
-    }
+    preg_match_all('/<(?:img|video|meta)\b[^>]*>/i', $html, $tags);
     $attribut = function (string $tag, string $name): string {
         return preg_match('/\s' . $name . '\s*=\s*(["\'])(.*?)\1/is', $tag, $m)
             ? html_entity_decode($m[2], ENT_QUOTES | ENT_HTML5, 'UTF-8') : '';
@@ -413,13 +413,25 @@ function findeBild(string $html, string $seite): ?string
     $wahl = null;
     $beste = 0;
     foreach ($tags[0] as $tag) {
-        // Lazy-Loading: echte Adresse steht oft in data-src
-        $src = trim($attribut($tag, 'data-src') ?: $attribut($tag, 'src'));
+        $bonus = 0;
+        if (stripos($tag, '<meta') === 0) {
+            $art = $attribut($tag, 'property') ?: $attribut($tag, 'name');
+            if (!preg_match('/^(og:image(:secure_url|:url)?|twitter:image)$/i', $art)) {
+                continue;
+            }
+            // die https-Variante (og:image:secure_url) bevorzugen
+            [$src, $bonus] = [trim($attribut($tag, 'content')), stripos($art, 'secure') ? 3 : 2];
+        } elseif (stripos($tag, '<video') === 0) {
+            [$src, $bonus] = [trim($attribut($tag, 'poster')), 1];
+        } else {
+            // Lazy-Loading: echte Adresse steht oft in data-src
+            $src = trim($attribut($tag, 'data-src') ?: $attribut($tag, 'src'));
+        }
         if ($src === '' || stripos($src, 'data:') === 0 || preg_match('/\.(svg|gif|ico)([?#]|$)/i', $src)) {
             continue;
         }
         $text = $attribut($tag, 'alt') . ' ' . $attribut($tag, 'title');
-        $punkte = 0;
+        $punkte = $bonus;
         if (preg_match('/cam/i', $src . ' ' . $text)) {
             $punkte += 3;
         }
@@ -620,7 +632,10 @@ function pruefeBild(array $e, int $start): array
     }
     $mime = (string) (new finfo(FILEINFO_MIME_TYPE))->buffer($e['daten']);
     if (!isset(BILD_TYPEN[$mime])) {
-        if ($e['typ'] === 'bild' && strpos($mime, 'text/') === 0
+        // Webseiten werden je nach libmagic-Version auch als application/javascript o. Ä. erkannt
+        $textartig = strpos($mime, 'text/') === 0 || preg_match('/javascript|json|xml|x-empty/', $mime)
+            || preg_match('/<(!doctype\s+html|html|head|body)\b/i', substr($e['daten'], 0, 4096));
+        if ($e['typ'] === 'bild' && $textartig
             && ($bild = findeBild($e['daten'], $e['url'])) !== null) {
             $e['vorschlag'] = 'html:' . $e['url'];
             $e['gefunden'] = $bild;               // Alternative: Bild-Adresse direkt verwenden
