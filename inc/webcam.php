@@ -119,6 +119,7 @@ function db(): PDO
         'pruef_status'  => "TEXT NOT NULL DEFAULT ''",  // LIEFERT, GLEICH, ALT, FEHLER
         'pruef_meldung' => "TEXT NOT NULL DEFAULT ''",
         'pruef_datei'   => 'TEXT',                       // Testbild in BILD_VERZ/_pruefung
+        'ausschnitt'    => "TEXT NOT NULL DEFAULT ''",  // '' = ganzes Bild, sonst "links,oben,rechts,unten" in %
     ];
     $vorhanden = array_column($db->query('PRAGMA table_info(webcams)')->fetchAll(), 'name');
     foreach ($neueSpalten as $spalte => $art) {
@@ -233,6 +234,7 @@ function pruefeEingaben(array $e, int $id = 0): array
         'notiz'  => trim((string) ($e['notiz'] ?? '')),
         'aktiv'  => empty($e['aktiv']) ? 0 : 1,
         'darstellung' => in_array($e['darstellung'] ?? '', ['ganz', 'fuellen'], true) ? $e['darstellung'] : '',
+        'ausschnitt'  => normalisiereAusschnitt((string) ($e['ausschnitt'] ?? '')),
     ];
     if ($d['name'] === '') {
         $d['name'] = slug($d['titel']);
@@ -250,6 +252,12 @@ function pruefeEingaben(array $e, int $id = 0): array
             $fehler[] = "Der Dateiname „{$d['name']}“ ist schon vergeben.";
         }
     }
+    if ($d['ausschnitt'] === null) {
+        $fehler[] = 'Ausschnitt: bitte vier Prozentwerte „links,oben,rechts,unten“ angeben, z. B. 35,10,70,100 – oder leer lassen.';
+        $d['ausschnitt'] = trim((string) ($e['ausschnitt'] ?? ''));
+    } elseif ($d['ausschnitt'] !== '' && !function_exists('imagecreatefromstring')) {
+        $fehler[] = 'Für einen Ausschnitt fehlt die PHP-Erweiterung GD: sudo apt install php-gd';
+    }
     if (!preg_match('#^((html|mjpeg):)?https?://\S+$#i', $d['quelle'])) {
         $fehler[] = 'Die URL muss mit http:// oder https:// beginnen und darf keine Leerzeichen enthalten.';
     } elseif (($andere = quelleVergeben($d['quelle'], $id)) !== null) {
@@ -260,10 +268,10 @@ function pruefeEingaben(array $e, int $id = 0): array
 
 function legeAn(array $d): int
 {
-    db()->prepare('INSERT INTO webcams (name, titel, quelle, gruppe, notiz, aktiv, darstellung, erstellt)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    db()->prepare('INSERT INTO webcams (name, titel, quelle, gruppe, notiz, aktiv, darstellung, ausschnitt, erstellt)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         ->execute([$d['name'], $d['titel'], $d['quelle'], $d['gruppe'], $d['notiz'], $d['aktiv'],
-                   $d['darstellung'] ?? '', time()]);
+                   $d['darstellung'] ?? '', $d['ausschnitt'] ?? '', time()]);
     return (int) db()->lastInsertId();
 }
 
@@ -284,11 +292,11 @@ function aendere(array $alt, array $d): void
     }
     $quelleNeu = $d['quelle'] !== $alt['quelle'];
     db()->prepare('UPDATE webcams SET name = ?, titel = ?, quelle = ?, gruppe = ?, notiz = ?, darstellung = ?,
-                   datei = ?, pruef_datei = ?'
+                   ausschnitt = ?, datei = ?, pruef_datei = ?'
                   . ($quelleNeu ? ", status = 'NEU', meldung = '', fehler_folge = 0, pruef_status = '', pruef_meldung = ''" : '')
                   . ' WHERE id = ?')
         ->execute([$d['name'], $d['titel'], $d['quelle'], $d['gruppe'], $d['notiz'], $d['darstellung'],
-                   $datei, $pruefDatei, $alt['id']]);
+                   $d['ausschnitt'], $datei, $pruefDatei, $alt['id']]);
     if ((bool) $alt['aktiv'] !== (bool) $d['aktiv']) {
         setzeAktiv($alt['id'], (bool) $d['aktiv']);
     }
@@ -618,6 +626,68 @@ function exifZeit(string $daten): ?int
 }
 
 /**
+ * Ausschnitt-Angabe prüfen: "links,oben,rechts,unten" in Prozent des Bildes.
+ * Liefert '' (ganzes Bild), die bereinigte Angabe oder null, wenn sie ungültig ist.
+ */
+function normalisiereAusschnitt(string $text): ?string
+{
+    $text = trim(str_replace(['%', ';'], ['', ','], $text));
+    if ($text === '') {
+        return '';
+    }
+    $werte = preg_split('/\s*,\s*|\s+/', $text);
+    if (count($werte) !== 4) {
+        return null;
+    }
+    foreach ($werte as $i => $w) {
+        $w = str_replace(',', '.', $w);
+        if (!is_numeric($w) || $w < 0 || $w > 100) {
+            return null;
+        }
+        $werte[$i] = round((float) $w, 1);
+    }
+    [$l, $o, $r, $u] = $werte;
+    if ($r - $l < 1 || $u - $o < 1) {
+        return null;
+    }
+    if ([$l, $o, $r, $u] == [0, 0, 100, 100]) {
+        return '';
+    }
+    return implode(',', array_map(function ($w) { return rtrim(rtrim(number_format($w, 1, '.', ''), '0'), '.'); }, $werte));
+}
+
+/**
+ * Den eingestellten Ausschnitt aus einem geprüften Bild schneiden (z. B. aus 360°-Panoramen).
+ * Gleiches Ausgangsbild ergibt gleiches Ergebnis – "Bild unverändert" funktioniert also weiter.
+ */
+function schneideAus(array $p, string $ausschnitt): array
+{
+    if ($ausschnitt === '' || isset($p['fehler'])) {
+        return $p;
+    }
+    if (!function_exists('imagecreatefromstring')) {
+        return ['fehler' => 'Ausschnitt nicht möglich: PHP-Erweiterung GD fehlt (sudo apt install php-gd)'] + $p;
+    }
+    [$l, $o, $r, $u] = array_map('floatval', explode(',', $ausschnitt));
+    $x = (int) round($p['breite'] * $l / 100);
+    $y = (int) round($p['hoehe'] * $o / 100);
+    $b = max(1, (int) round($p['breite'] * $r / 100) - $x);
+    $h = max(1, (int) round($p['hoehe'] * $u / 100) - $y);
+    $bild = @imagecreatefromstring($p['daten']);
+    $teil = $bild ? imagecrop($bild, ['x' => $x, 'y' => $y, 'width' => $b, 'height' => $h]) : false;
+    if (!$teil) {
+        return ['fehler' => 'Ausschnitt nicht möglich (Bild nicht lesbar)'] + $p;
+    }
+    ob_start();
+    $png = $p['endung'] === 'png';
+    $png ? imagepng($teil) : imagejpeg($teil, null, 90);
+    $p['daten'] = (string) ob_get_clean();
+    $p['endung'] = $png ? 'png' : 'jpg';
+    [$p['breite'], $p['hoehe'], $p['groesse']] = [$b, $h, strlen($p['daten'])];
+    return $p;
+}
+
+/**
  * Prüft ein Download-Ergebnis: echtes Bild? Größe? Aufnahmezeit?
  * Ergänzt endung, breite, hoehe, groesse, aufnahme, aufnahme_quelle (server|exif|keine)
  * bzw. fehler und ggf. vorschlag (html:/mjpeg:-Quelle).
@@ -749,7 +819,7 @@ function ladeWebcams(array $cams): array
     }
     $alle = [];
     ladeAlle($quellen, function ($id, array $e) use (&$alle, $nachId, $start): void {
-        $p = pruefeBild($e, $start);
+        $p = schneideAus(pruefeBild($e, $start), $nachId[$id]['ausschnitt']);
         $s = verarbeite($nachId[$id], $p, $start) + ['breite' => $p['breite'] ?? null, 'hoehe' => $p['hoehe'] ?? null];
         speichereStatus((int) $id, $s, $start);
         $alle[$id] = $s + ['url' => $p['url']];
@@ -909,7 +979,7 @@ function pruefeAusgeschaltete(array $cams): array
     @mkdir(BILD_VERZ . '/' . PRUEF_VERZ, 0775, true);
     ladeAlle(array_column($cams, 'quelle', 'id'), function ($id, array $e) use ($nachId, $start, &$wieder): void {
         $c = $nachId[$id];
-        $p = pruefeBild($e, $start);
+        $p = schneideAus(pruefeBild($e, $start), $c['ausschnitt']);
         $pruefDatei = $c['pruef_datei'];
         if (isset($p['fehler'])) {
             [$status, $meldung] = ['FEHLER', $p['fehler']];
