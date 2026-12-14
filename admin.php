@@ -205,6 +205,9 @@ function kopf(string $titel, bool $navigation = true): void
   .zuschnitt img { margin-top: 0 !important; -webkit-user-drag: none; }
   .zuschnitt .rahmen { position: absolute; border: 2px solid #ffd400; box-shadow: 0 0 0 9999px rgba(0,0,0,.55); pointer-events: none; }
   .zuschnitt { overflow: hidden; border-radius: 6px; }
+  .verhaeltnisse { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; font-size: 14px; }
+  .verhaeltnisse button { min-height: 30px; padding: 2px 10px; font-size: 14px; }
+  .verhaeltnisse button.an { background: var(--akzent); border-color: var(--akzent); color: var(--akzent-text); }
   #testergebnis .gut { color: var(--ok); font-weight: 600; }
   #testergebnis .schlecht { color: var(--fehler); font-weight: 600; }
   #testergebnis .warn { color: var(--alt); font-weight: 600; }
@@ -635,8 +638,9 @@ if ($formular !== null || $seite === 'neu' || $seite === 'bearbeiten') {
           var img = el('img'); img.src = r.vorschau; img.alt = 'Vorschau';
           var box = el('div', 'zuschnitt'); box.appendChild(img);
           ergebnis.appendChild(box);
-          ergebnis.appendChild(el('div', 'klein', 'Ausschnitt wählen: Bereich in der Vorschau aufziehen.'));
-          zuschnitt(box);
+          ergebnis.appendChild(el('div', 'klein', 'Ausschnitt: Bereich in der Vorschau aufziehen, zum Verschieben im Rahmen ziehen. '
+            + 'Mit Seitenverhältnis füllt der Ausschnitt den Bildschirm ohne Beschneiden (16:10 = übliches Tablet).'));
+          zuschnitt(box, img);
         } else {
           ergebnis.appendChild(el('div', 'schlecht', '✘ ' + r.fehler));
           ergebnis.appendChild(el('div', 'klein', r.url));
@@ -662,36 +666,98 @@ if ($formular !== null || $seite === 'neu' || $seite === 'bearbeiten') {
         }
       }
       // Ausschnitt in der Vorschau aufziehen → Feld "ausschnitt" (Prozent)
-      function zuschnitt(box) {
-        var rahmen = el('div', 'rahmen'), start = null, feld = f.ausschnitt;
-        function zeichne(w) {
+      // Ausschnitt in der Vorschau aufziehen → Feld "ausschnitt" (Prozent).
+      // Mit Seitenverhältnis (z. B. 16:10 wie das Tablet) bleibt der Rahmen in diesem Format.
+      // Ziehen im Rahmen verschiebt ihn.
+      var VERHAELTNISSE = [['frei', 0], ['16:10', 1.6], ['16:9', 16 / 9], ['4:3', 4 / 3], ['3:2', 1.5]];
+      function zuschnitt(box, img) {
+        var rahmen = el('div', 'rahmen'), feld = f.ausschnitt, w = null, zug = null;
+        var verhaeltnis = Number(localStorage.getItem('webcamVerhaeltnis') || 0);
+        var leiste = el('div', 'verhaeltnisse', 'Seitenverhältnis: ');
+        // Höhe in % für eine Breite in %, damit das Pixelverhältnis stimmt
+        function hoeheFuer(breite) { return breite * img.naturalWidth / (verhaeltnis * img.naturalHeight); }
+        function rund(z) { return z < 1 ? 0 : z > 99 ? 100 : Math.round(z * 10) / 10; }   // Ränder einrasten
+        function setze(neu, insFeld) {
+          w = neu;
           if (!w) { rahmen.remove(); return; }
           rahmen.style.left = w[0] + '%'; rahmen.style.top = w[1] + '%';
           rahmen.style.width = (w[2] - w[0]) + '%'; rahmen.style.height = (w[3] - w[1]) + '%';
           box.appendChild(rahmen);
+          if (insFeld) feld.value = w.map(function (z) { return Math.round(z * 10) / 10; }).join(',');
         }
         function ausFeld() {
-          var w = feld.value.replace(/%/g, '').split(/[\s,;]+/).map(Number);
-          zeichne(w.length === 4 && w.every(function (z) { return z >= 0 && z <= 100; }) && w[2] > w[0] && w[3] > w[1] ? w : null);
+          var z = feld.value.replace(/%/g, '').split(/[\s,;]+/).map(Number);
+          setze(z.length === 4 && z.every(function (x) { return x >= 0 && x <= 100; }) && z[2] > z[0] && z[3] > z[1] ? z : null);
         }
+        // Rahmen mit Mittelpunkt (mx, my) und Breite b ins Format bringen und ins Bild schieben
+        function imFormat(mx, my, b) {
+          var h = hoeheFuer(b);
+          if (h > 100) { b = b * 100 / h; h = 100; }
+          if (b > 100) { h = h * 100 / b; b = 100; }
+          var l = Math.min(Math.max(mx - b / 2, 0), 100 - b), o = Math.min(Math.max(my - h / 2, 0), 100 - h);
+          return [l, o, l + b, o + h];
+        }
+        function waehle(v) {
+          verhaeltnis = v;
+          localStorage.setItem('webcamVerhaeltnis', String(v));
+          markiere();
+          if (!v || !img.naturalWidth) return;
+          // vorhandenen Rahmen ins Format bringen (Höhe behalten), sonst möglichst großer Rahmen in der Mitte
+          var b = w ? (w[3] - w[1]) * verhaeltnis * img.naturalHeight / img.naturalWidth : 100;
+          setze(w ? imFormat((w[0] + w[2]) / 2, (w[1] + w[3]) / 2, b) : imFormat(50, 50, 100), true);
+        }
+        function markiere() {
+          [].forEach.call(leiste.querySelectorAll('button[data-v]'), function (k) { k.className = Number(k.dataset.v) === verhaeltnis ? 'an' : ''; });
+        }
+        VERHAELTNISSE.forEach(function (v) {
+          var k = el('button', '', v[0]);
+          k.type = 'button'; k.dataset.v = v[1];
+          k.onclick = function () { waehle(v[1]); };
+          leiste.appendChild(k);
+        });
+        var weg = el('button', '', '✕ ganzes Bild');
+        weg.type = 'button';
+        weg.onclick = function () { feld.value = ''; setze(null); };
+        leiste.appendChild(weg);
+        box.parentNode.insertBefore(leiste, box);
         function punkt(ev) {
           var r = box.getBoundingClientRect();
           return [Math.min(100, Math.max(0, (ev.clientX - r.left) / r.width * 100)),
                   Math.min(100, Math.max(0, (ev.clientY - r.top) / r.height * 100))];
         }
-        function rund(z) { return z < 1 ? 0 : z > 99 ? 100 : Math.round(z * 10) / 10; }   // Ränder einrasten
-        box.addEventListener('pointerdown', function (ev) { ev.preventDefault(); box.setPointerCapture(ev.pointerId); start = punkt(ev); });
-        box.addEventListener('pointermove', function (ev) {
-          if (!start) return;
+        box.addEventListener('pointerdown', function (ev) {
+          ev.preventDefault();
+          box.setPointerCapture(ev.pointerId);
           var p = punkt(ev);
-          var w = [Math.min(start[0], p[0]), Math.min(start[1], p[1]), Math.max(start[0], p[0]), Math.max(start[1], p[1])].map(rund);
-          if (w[2] - w[0] < 1 || w[3] - w[1] < 1) return;
-          feld.value = w.join(',');
-          zeichne(w);
+          var drin = w && p[0] > w[0] && p[0] < w[2] && p[1] > w[1] && p[1] < w[3];
+          zug = { start: p, verschieben: drin, alt: w && w.slice() };
         });
-        box.addEventListener('pointerup', function () { start = null; });
+        box.addEventListener('pointermove', function (ev) {
+          if (!zug) return;
+          var p = punkt(ev), s = zug.start, n;
+          if (zug.verschieben) {
+            var a = zug.alt, b = a[2] - a[0], h = a[3] - a[1];
+            var l = Math.min(Math.max(a[0] + p[0] - s[0], 0), 100 - b), o = Math.min(Math.max(a[1] + p[1] - s[1], 0), 100 - h);
+            n = [l, o, l + b, o + h];
+          } else if (verhaeltnis) {
+            // Breite folgt der Maus, Höhe ergibt sich aus dem Format; an den Bildrändern begrenzen
+            var rx = p[0] >= s[0] ? 1 : -1, ry = p[1] >= s[1] ? 1 : -1;
+            var b2 = Math.max(Math.abs(p[0] - s[0]), Math.abs(p[1] - s[1]) * verhaeltnis * img.naturalHeight / img.naturalWidth);
+            b2 = Math.min(b2, rx > 0 ? 100 - s[0] : s[0]);
+            var h2 = hoeheFuer(b2), platz = ry > 0 ? 100 - s[1] : s[1];
+            if (h2 > platz) { b2 = b2 * platz / h2; h2 = platz; }
+            n = [rx > 0 ? s[0] : s[0] - b2, ry > 0 ? s[1] : s[1] - h2, 0, 0];
+            n[2] = n[0] + b2; n[3] = n[1] + h2;
+          } else {
+            n = [Math.min(s[0], p[0]), Math.min(s[1], p[1]), Math.max(s[0], p[0]), Math.max(s[1], p[1])].map(rund);
+          }
+          if (n[2] - n[0] < 1 || n[3] - n[1] < 1) return;
+          setze(n, true);
+        });
+        box.addEventListener('pointerup', function () { zug = null; });
         feld.addEventListener('input', ausFeld);
         ausFeld();
+        markiere();
       }
       function teste() {
         if (!f.url.value) { f.url.focus(); return; }

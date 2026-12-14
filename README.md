@@ -88,7 +88,9 @@ Cron-Job dürften sie nicht mehr ändern.
   Ränder nicht abgeschnitten werden. Für viele Webcams auf einmal: Gruppe wählen → „alle sichtbaren
   auswählen“ → „Darstellung setzen“.
 * **Ausschnitt pro Webcam:** nur einen Teil des Bildes zeigen, z. B. bei 360°-Panoramen. Nach
-  „Testen“ den Bereich in der Vorschau aufziehen; gespeichert wird `links,oben,rechts,unten` in
+  „Testen“ den Bereich in der Vorschau aufziehen (im Rahmen ziehen verschiebt ihn). Mit einem
+  Seitenverhältnis wie 16:10 (übliches Tablet) behält der Rahmen dieses Format und füllt den
+  Bildschirm später ohne Beschneiden. Gespeichert wird `links,oben,rechts,unten` in
   Prozent. Der Ausschnitt wird beim Download zugeschnitten. Braucht die PHP-Erweiterung GD:
   `sudo apt install php-gd`, danach den Webserver neu starten.
 * **Ausgeschaltete Webcams** werden alle 7 Tage automatisch getestet. „⟳ Prüfen“ testet sofort.
