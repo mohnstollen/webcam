@@ -201,6 +201,10 @@ function kopf(string $titel, bool $navigation = true): void
   #testergebnis { margin: 0 0 16px; padding: 12px; border-radius: 8px; border: 1px solid var(--linie); background: var(--hg); }
   #testergebnis:empty { display: none; }
   #testergebnis img { max-width: 100%; max-height: 300px; border-radius: 6px; display: block; margin-top: 8px; }
+  .zuschnitt { position: relative; display: inline-block; margin-top: 8px; touch-action: none; cursor: crosshair; user-select: none; }
+  .zuschnitt img { margin-top: 0 !important; -webkit-user-drag: none; }
+  .zuschnitt .rahmen { position: absolute; border: 2px solid #ffd400; box-shadow: 0 0 0 9999px rgba(0,0,0,.55); pointer-events: none; }
+  .zuschnitt { overflow: hidden; border-radius: 6px; }
   #testergebnis .gut { color: var(--ok); font-weight: 600; }
   #testergebnis .schlecht { color: var(--fehler); font-weight: 600; }
   #testergebnis .warn { color: var(--alt); font-weight: 600; }
@@ -382,8 +386,11 @@ if ($aktion !== '') {
             $cam = webcamPerId($id);
             if ($test && $cam['aktiv']) {
                 // Getestetes Bild gleich übernehmen → sofort in der Slideshow
+                $test = schneideAus($test, $cam['ausschnitt']);
                 $s = verarbeite($cam, $test, $test['start']) + ['breite' => $test['breite'], 'hoehe' => $test['hoehe']];
                 speichereStatus($id, $s, $test['start']);
+            } elseif ($alt && $cam['aktiv'] && $cam['ausschnitt'] !== $alt['ausschnitt']) {
+                ladeWebcams([$cam]);                  // neuer Ausschnitt → gleich neu laden
             }
             weiter('admin.php#cam' . $id, ($alt ? 'Gespeichert: ' : 'Hinzugefügt: ') . $d['titel']);
             // no break
@@ -579,6 +586,13 @@ if ($formular !== null || $seite === 'neu' || $seite === 'bearbeiten') {
         <div class="klein">„Ganzes Bild“ empfiehlt sich für Wetterkarten und Grafiken, deren Ränder nicht abgeschnitten werden dürfen.</div>
       </div>
       <div class="feld">
+        <label for="ausschnitt">Ausschnitt</label>
+        <input type="text" id="ausschnitt" name="ausschnitt" value="<?= h($d['ausschnitt'] ?? '') ?>" placeholder="leer = ganzes Bild" autocomplete="off">
+        <div class="klein">Nur einen Teil des Bildes zeigen, z. B. bei 360°-Panoramen. Nach dem Testen den Bereich
+          in der Vorschau mit der Maus oder dem Finger aufziehen – oder von Hand eintragen:
+          <code>links,oben,rechts,unten</code> in Prozent, z. B. <code>35,10,70,100</code>.</div>
+      </div>
+      <div class="feld">
         <label><input type="checkbox" name="aktiv" value="1" <?= $d['aktiv'] ? 'checked' : '' ?>> In der Slideshow anzeigen (aktiv)</label>
       </div>
       <?php if ($formular['veraltet']): ?>
@@ -619,7 +633,10 @@ if ($formular !== null || $seite === 'neu' || $seite === 'bearbeiten') {
           if (r.veraltet) ergebnis.appendChild(el('div', 'warn', '⚠ Das Bild ist veraltet – die Webcam ist vermutlich außer Betrieb.'));
           if (r.klein) ergebnis.appendChild(el('div', 'warn', 'Hinweis: geringe Auflösung – auf dem Tablet wird das Bild unscharf.'));
           var img = el('img'); img.src = r.vorschau; img.alt = 'Vorschau';
-          ergebnis.appendChild(img);
+          var box = el('div', 'zuschnitt'); box.appendChild(img);
+          ergebnis.appendChild(box);
+          ergebnis.appendChild(el('div', 'klein', 'Ausschnitt wählen: Bereich in der Vorschau aufziehen.'));
+          zuschnitt(box);
         } else {
           ergebnis.appendChild(el('div', 'schlecht', '✘ ' + r.fehler));
           ergebnis.appendChild(el('div', 'klein', r.url));
@@ -643,6 +660,38 @@ if ($formular !== null || $seite === 'neu' || $seite === 'bearbeiten') {
             'Direkt: ein Download weniger. Als Webseite: funktioniert weiter, falls die Seite die Bild-Adresse ändert.'));
           ergebnis.appendChild(zeile);
         }
+      }
+      // Ausschnitt in der Vorschau aufziehen → Feld "ausschnitt" (Prozent)
+      function zuschnitt(box) {
+        var rahmen = el('div', 'rahmen'), start = null, feld = f.ausschnitt;
+        function zeichne(w) {
+          if (!w) { rahmen.remove(); return; }
+          rahmen.style.left = w[0] + '%'; rahmen.style.top = w[1] + '%';
+          rahmen.style.width = (w[2] - w[0]) + '%'; rahmen.style.height = (w[3] - w[1]) + '%';
+          box.appendChild(rahmen);
+        }
+        function ausFeld() {
+          var w = feld.value.replace(/%/g, '').split(/[\s,;]+/).map(Number);
+          zeichne(w.length === 4 && w.every(function (z) { return z >= 0 && z <= 100; }) && w[2] > w[0] && w[3] > w[1] ? w : null);
+        }
+        function punkt(ev) {
+          var r = box.getBoundingClientRect();
+          return [Math.min(100, Math.max(0, (ev.clientX - r.left) / r.width * 100)),
+                  Math.min(100, Math.max(0, (ev.clientY - r.top) / r.height * 100))];
+        }
+        function rund(z) { return z < 1 ? 0 : z > 99 ? 100 : Math.round(z * 10) / 10; }   // Ränder einrasten
+        box.addEventListener('pointerdown', function (ev) { ev.preventDefault(); box.setPointerCapture(ev.pointerId); start = punkt(ev); });
+        box.addEventListener('pointermove', function (ev) {
+          if (!start) return;
+          var p = punkt(ev);
+          var w = [Math.min(start[0], p[0]), Math.min(start[1], p[1]), Math.max(start[0], p[0]), Math.max(start[1], p[1])].map(rund);
+          if (w[2] - w[0] < 1 || w[3] - w[1] < 1) return;
+          feld.value = w.join(',');
+          zeichne(w);
+        });
+        box.addEventListener('pointerup', function () { start = null; });
+        feld.addEventListener('input', ausFeld);
+        ausFeld();
       }
       function teste() {
         if (!f.url.value) { f.url.focus(); return; }
@@ -875,6 +924,7 @@ if (!$lauf): ?>
         <div class="hinweis<?= $c['pruef_status'] === 'LIEFERT' ? ' gut' : '' ?>">
           <?= $c['pruef_status'] === 'LIEFERT' ? '✔' : '✘' ?> Test <?= h(zeitText($c['pruef_zeit'])) ?>: <?= h($c['pruef_meldung']) ?></div>
       <?php endif; ?>
+      <?php if (($c['ausschnitt'] ?? '') !== ''): ?><div class="hinweis klein">✂ Ausschnitt <?= h($c['ausschnitt']) ?> %</div><?php endif; ?>
       <?php if ($c['darstellung'] !== ''): ?><div class="hinweis klein">🖼 <?= h(DARSTELLUNGEN[$c['darstellung']] ?? '') ?></div><?php endif; ?>
       <?php if ($c['notiz'] !== ''): ?><div class="hinweis klein">📝 <?= h($c['notiz']) ?></div><?php endif; ?>
       <div class="klein" style="margin-top:4px">

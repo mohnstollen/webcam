@@ -19,8 +19,8 @@ lässt sich alles jederzeit als Textliste exportieren und wieder importieren.
 ## Umstieg von der Version mit bash-Skripten
 
 ```sh
-# 1. Pakete (php-sqlite3 und php-curl werden neu gebraucht)
-sudo apt install php-cli php-sqlite3 php-curl ffmpeg
+# 1. Pakete (php-sqlite3 und php-curl werden neu gebraucht, php-gd nur für Ausschnitte)
+sudo apt install php-cli php-sqlite3 php-curl php-gd ffmpeg
 sudo systemctl restart apache2          # wichtig: erst danach kennt der Webserver die neuen Pakete
                                         # (bzw. php-fpm neu starten, je nach Webserver)
 
@@ -87,6 +87,10 @@ Cron-Job dürften sie nicht mehr ändern.
   oder „Immer bildschirmfüllend“. Für Wetterkarten empfiehlt sich „ganzes Bild“, damit Legende und
   Ränder nicht abgeschnitten werden. Für viele Webcams auf einmal: Gruppe wählen → „alle sichtbaren
   auswählen“ → „Darstellung setzen“.
+* **Ausschnitt pro Webcam:** nur einen Teil des Bildes zeigen, z. B. bei 360°-Panoramen. Nach
+  „Testen“ den Bereich in der Vorschau aufziehen; gespeichert wird `links,oben,rechts,unten` in
+  Prozent. Der Ausschnitt wird beim Download zugeschnitten. Braucht die PHP-Erweiterung GD:
+  `sudo apt install php-gd`, danach den Webserver neu starten.
 * **Ausgeschaltete Webcams** werden alle 7 Tage automatisch getestet. „⟳ Prüfen“ testet sofort.
   Beim Ausschalten wird das letzte Bild als Vergleich aufbewahrt. „Wieder erreichbar“ gilt nur bei
   einem aktuellen Bild, das sich davon unterscheidet; ein gleichbleibendes Störungsbild zählt nicht.
